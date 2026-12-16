@@ -7,6 +7,7 @@ DOMAIN = "eseecloud"
 DATA_COORDINATOR = "coordinator"
 DATA_CLIENT = "client"
 DATA_DEVICE = "device"
+DATA_CAPABILITIES = "capabilities"
 
 CONF_USERNAME = "username"
 CONF_PASSWORD = "password"

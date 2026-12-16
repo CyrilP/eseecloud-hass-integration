@@ -1,11 +1,10 @@
 {
   "domain": "eseecloud",
   "name": "EseeCloud",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "config_flow": true,
-  "documentation": "https://github.com/CyrilP/eseecloud-hass-integration",
-  "issue_tracker": "https://github.com/CyrilP/eseecloud-hass-integration/issues",
-  "codeowners": ["@CyrilP"],
+  "documentation": "https://github.com/yourusername/eseecloud-ha",
+  "codeowners": ["@yourusername"],
   "requirements": [
     "requests>=2.31",
     "websocket-client>=1.7",

@@ -19,6 +19,10 @@ P2PK / SOUP protocol stack (reverse-engineered, see
   from the cloud alarm feed.
 * **Binary sensor** that flips `on` when a new motion alarm arrives.
 * **Diagnostic sensor** for the newest event metadata.
+* **PTZ control** (pan / tilt / zoom / presets) for camera models that
+  support it — exposed as button entities and the `eseecloud.ptz_move`
+  service.  PTZ entities only appear when the device reports PTZ support
+  on first setup.
 
 Tested on a Juan Vision B4-Q-AP (firmware 4.2.52) H.265 WiFi camera.
 

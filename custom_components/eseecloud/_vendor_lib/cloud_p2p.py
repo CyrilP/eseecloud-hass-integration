@@ -199,6 +199,29 @@ _P2PK_MAGIC = b"P2PK"
 _P2PK_REQ_CTR_LOGIN = 0x1B4830B4
 P2PK_CMD_LOGIN = 140
 P2PK_CMD_LIVE = 30
+P2PK_CMD_PTZ = 20
+P2PK_CMD_SETTINGS = 80
+
+# PTZ action codes (from PROTOCOL.md §4.3 and the vendor smali
+# `Parameter.PtzOrder` mapping).  Send `stop` to end a continuous move.
+PTZ_ACTIONS: dict[str, int] = {
+    "stop": 0,
+    "auto": 1,
+    "up": 2,
+    "down": 3,
+    "left": 4,
+    "right": 5,
+    "iris_open": 6,
+    "iris_close": 7,
+    "zoom_in": 8,
+    "zoom_out": 9,
+    "focus_far": 10,
+    "focus_near": 11,
+    "aux": 12,
+    "preset_set": 13,
+    "preset_go": 14,
+    "preset_clear": 15,
+}
 
 
 def _build_p2pk(api_cmd: int, req_ctr: int, body: bytes,
@@ -531,3 +554,214 @@ class CloudLiveStream:
                 ws.send_binary(_build_iot(IOT_PONG, sess.sid, payload, tick=0))
             except Exception:
                 pass
+
+
+# ---------------------------------------------------------------------------
+# Short-lived control session (PTZ, capability probe) — no video stream open.
+# ---------------------------------------------------------------------------
+
+class CloudP2PControl:
+    """Short-lived P2PK session used for non-streaming commands.
+
+    Unlike :class:`CloudLiveStream` this does not call cmd=30 live-open; it
+    just authenticates and lets the caller send SOUP or PTZ commands then
+    close.  Use as a context manager::
+
+        with CloudP2PControl(eseeid, serial_id, device_password) as c:
+            caps = c.probe_capabilities()      # read IPCam feature flags
+            c.ptz("up", speed=6)               # non-blocking move-up
+            time.sleep(0.5)
+            c.ptz("stop")
+
+    Opening a session takes ~1-2 s (signaling + login).  PTZ moves are
+    fire-and-forget: the device acks via cmd=21 but the response is not
+    waited for, matching the vendor app's behaviour.
+    """
+
+    def __init__(
+        self,
+        eseeid: str,
+        serial_id: str,
+        device_password: str,
+        *,
+        device_user: str = "admin",
+    ) -> None:
+        self.eseeid = eseeid
+        self.serial_id = serial_id
+        self.device_password = device_password
+        self.device_user = device_user
+        self._sig_ws: Optional[websocket.WebSocket] = None
+        self._media_ws: Optional[websocket.WebSocket] = None
+        self._sess: Optional[_Session] = None
+        self._passwd_hash: Optional[str] = None
+
+    def open(self) -> None:
+        if self._media_ws is not None:
+            raise RuntimeError("already open")
+        sess = _Session()
+        cv2 = _resolve_signaling(self.eseeid, serial_id=self.serial_id)
+        server_sid = int(cv2.get("sid") or 0)
+        if server_sid:
+            sess.sid = server_sid
+        media_ip, media_port, sig_ws = _resolve_media_address(
+            cv2["ipv4"], int(cv2["tcpport"]), self.eseeid, sess,
+            apconv=int(cv2["apconv"]),
+        )
+        media_ws = _open_media_session(
+            media_ip, media_port, sess, amconv=int(cv2["amconv"]),
+        )
+        self._passwd_hash = calc_device_password(self.eseeid, self.device_password)
+        _send_p2pk_login(media_ws, sess, user=self.device_user,
+                          password_hash=self._passwd_hash)
+        # Drain login ACK + any initial pings
+        for _ in range(4):
+            data = _recv(media_ws, timeout=2.0)
+            if data is None:
+                break
+            parsed = _parse_iot(data)
+            if parsed and parsed[0] == IOT_PING:
+                media_ws.send_binary(_build_iot(
+                    IOT_PONG, sess.sid, parsed[4], tick=0,
+                ))
+        self._sig_ws = sig_ws
+        self._media_ws = media_ws
+        self._sess = sess
+
+    def close(self) -> None:
+        for ws in (self._media_ws, self._sig_ws):
+            try:
+                if ws is not None:
+                    ws.close()
+            except Exception:
+                pass
+        self._media_ws = None
+        self._sig_ws = None
+        self._sess = None
+
+    def __enter__(self) -> "CloudP2PControl":
+        self.open()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    # ------------------------------------------------------------------
+    # PTZ
+    # ------------------------------------------------------------------
+    def ptz(self, action: str, *, channel: int = 0, speed: int = 6,
+            preset: int = 0) -> None:
+        """Send a PTZ command.
+
+        ``action`` is one of the keys in :data:`PTZ_ACTIONS`
+        (``up``/``down``/``left``/``right``/``stop``/``zoom_in``/
+        ``zoom_out``/``preset_go``/``preset_set``/``preset_clear``/…).
+
+        For directional moves, ``speed`` 3-8 (default 6, matches vendor).
+        For preset ops, pass the preset index in ``preset``.
+        """
+        if self._media_ws is None or self._sess is None:
+            raise RuntimeError("not open")
+        if action not in PTZ_ACTIONS:
+            raise ValueError(f"unknown PTZ action: {action!r}")
+        act = PTZ_ACTIONS[action]
+        param1 = preset if action.startswith("preset") else max(3, min(8, int(speed)))
+        param2 = 0
+        body = struct.pack("<IIII", channel, act, param1, param2)
+        req_ctr = random.randint(0x10000000, 0x7FFFFFFF)
+        api_pkt = _build_p2pk(P2PK_CMD_PTZ, req_ctr, body)
+        self._media_ws.send_binary(_build_iot(
+            IOT_DATA_PRIOR, self._sess.sid, api_pkt, tick=self._sess.bump(),
+        ))
+        _LOG.info("PTZ cmd=20 ch=%d action=%s(%d) p1=%d p2=%d",
+                   channel, action, act, param1, param2)
+
+    # ------------------------------------------------------------------
+    # Capability probe
+    # ------------------------------------------------------------------
+    def probe_capabilities(self, *, channel: int = 0,
+                           timeout: float = 5.0) -> dict:
+        """Query the device and return a flat capability dict.
+
+        Returns something like::
+
+            {
+              "ptz": True,
+              "ptz_speed": 6,
+              "model": "B4-Q-AP",
+              "firmware": "4.2.52.0",
+              "ir": False,
+              ...
+            }
+
+        Keys are inferred from the vendor SOUP response; missing keys mean
+        the device didn't report that capability.
+        """
+        if self._media_ws is None or self._sess is None:
+            raise RuntimeError("not open")
+        assert self._passwd_hash is not None
+
+        req = {
+            "Version": "2.0.0",
+            "Method": "get",
+            "IPCam": {
+                "DeviceInfo": {},
+                "ptzManager": {},
+                "ChannelInfo": [{}],
+                "Feature": {},
+                "WorkMode": {},
+            },
+            "Authorization": {
+                "Verify": "", "username": self.device_user,
+                "password": self._passwd_hash,
+            },
+        }
+        import json as _json
+        json_bytes = _json.dumps(req, separators=(",", ":")).encode()
+        inner = struct.pack("<I", len(json_bytes)) + json_bytes
+        inner = inner.ljust(2052, b"\x00")
+        api_pkt = _build_p2pk(P2PK_CMD_SETTINGS, 0x498A63FD, inner)
+        self._media_ws.send_binary(_build_iot(
+            IOT_DATA_PRIOR, self._sess.sid, api_pkt,
+            tick=self._sess.bump(),
+        ))
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            data = _recv(self._media_ws, timeout=1.0)
+            if data is None:
+                continue
+            parsed = _parse_iot(data)
+            if not parsed:
+                continue
+            cmd, _, _, _, payload, _ = parsed
+            if cmd == IOT_PING:
+                self._media_ws.send_binary(_build_iot(
+                    IOT_PONG, self._sess.sid, payload, tick=0,
+                ))
+                continue
+            if cmd != IOT_DATA_PRIOR or payload[:4] != _P2PK_MAGIC:
+                continue
+            api_cmd = struct.unpack("<I", payload[12:16])[0]
+            if api_cmd != 81:
+                continue
+            body_len = struct.unpack("<I", payload[20:24])[0]
+            body = payload[24:24 + body_len]
+            inner_len = struct.unpack("<I", body[:4])[0]
+            body_json = body[4:4 + inner_len].rstrip(b"\x00")
+            try:
+                obj = _json.loads(body_json)
+            except Exception:
+                continue
+            ipcam = obj.get("IPCam") or {}
+            dev = ipcam.get("DeviceInfo") or {}
+            ptz = ipcam.get("ptzManager")
+            return {
+                "ptz": isinstance(ptz, dict),
+                "ptz_speed": (ptz or {}).get("ptzCtrlSpeed", 6),
+                "model": dev.get("Model"),
+                "firmware": dev.get("FWVersion"),
+                "mac": dev.get("MAC"),
+                "raw": obj,
+            }
+        _LOG.warning("probe_capabilities: no reply in %.1fs", timeout)
+        return {"ptz": False}

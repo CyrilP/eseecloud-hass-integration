@@ -1214,3 +1214,62 @@ a short-lived stream + `-f mjpeg -frames:v 1`.
 Public helper module: `eseecloud.cloud_p2p.CloudLiveStream` — a context
 manager that encapsulates the whole signaling / login / open-stream
 dance.  See docstring + §12.3 for the flow.
+
+## 14. PTZ support (shipped in integration v2.2)
+
+PTZ (Pan / Tilt / Zoom) is a P2PK cmd=20 with a 16-byte body:
+
+```
+uint32 LE  channel     (0-based, usually 0)
+uint32 LE  action      (see table below)
+uint32 LE  param1      (speed 3-8 for moves, preset index for preset_*)
+uint32 LE  param2      (reserved, 0)
+```
+
+The device acks with cmd=21 (we fire-and-forget; same behaviour as the
+vendor app).  A directional move continues until a ``stop`` is sent.
+
+### Action codes (from vendor Java ``Parameter.PtzOrder`` enum)
+
+| Code | Name             | Notes |
+|------|------------------|-------|
+| 0    | ``stop``         | end current movement |
+| 1    | ``auto``         | start auto-rotation (not all cams) |
+| 2    | ``up``           | tilt up |
+| 3    | ``down``         | tilt down |
+| 4    | ``left``         | pan left |
+| 5    | ``right``        | pan right |
+| 6    | ``iris_open``    | iris open |
+| 7    | ``iris_close``   | iris close |
+| 8    | ``zoom_in``      | zoom in |
+| 9    | ``zoom_out``     | zoom out |
+| 10   | ``focus_far``    | focus far |
+| 11   | ``focus_near``   | focus near |
+| 12   | ``aux``          | aux (model-dependent) |
+| 13   | ``preset_set``   | save preset — pass index in ``param1`` |
+| 14   | ``preset_go``    | recall preset — pass index in ``param1`` |
+| 15   | ``preset_clear`` | delete preset — pass index in ``param1`` |
+
+### Capability probe
+
+PTZ-capable cameras advertise support in their SOUP settings response at
+``IPCam.ptzManager.ptzCtrlSpeed`` (default move speed, 6).  Non-PTZ
+cameras omit the ``ptzManager`` key entirely.
+
+The integration queries this once at setup via
+``CloudP2PControl.probe_capabilities()`` and only creates PTZ button
+entities + enables the ``eseecloud.ptz_move`` service for cameras that
+support PTZ.
+
+### Pure-Python helper
+
+```python
+from eseecloud.cloud_p2p import CloudP2PControl, PTZ_ACTIONS
+
+with CloudP2PControl(eseeid, serial_id, device_password) as c:
+    caps = c.probe_capabilities()      # {"ptz": True, "ptz_speed": 6, ...}
+    c.ptz("left", speed=6)
+    time.sleep(0.5)
+    c.ptz("stop")
+    c.ptz("preset_go", preset=3)
+```

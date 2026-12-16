@@ -1,0 +1,80 @@
+ptz_move:
+  name: PTZ move
+  description: >
+    Send a PTZ command to an EseeCloud camera (over the cloud P2P relay).
+    For directional moves, provide `duration` to auto-send a `stop` after
+    the given number of seconds; otherwise call again with `action: stop`.
+  fields:
+    eseeid:
+      name: EseeCloud device ID
+      description: The device's eseeid (visible in Settings → Devices).
+      required: true
+      example: "1234567890"
+      selector:
+        text:
+    action:
+      name: Action
+      description: Movement to perform.
+      required: true
+      default: up
+      selector:
+        select:
+          options:
+            - stop
+            - auto
+            - up
+            - down
+            - left
+            - right
+            - zoom_in
+            - zoom_out
+            - focus_far
+            - focus_near
+            - iris_open
+            - iris_close
+            - aux
+            - preset_set
+            - preset_go
+            - preset_clear
+    speed:
+      name: Speed
+      description: >
+        Motor speed, 3-8 (default 6).  Only used for directional moves.
+      default: 6
+      selector:
+        number:
+          min: 3
+          max: 8
+          step: 1
+    channel:
+      name: Channel
+      description: Channel number (0-based). Multi-camera NVRs only.
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 63
+          step: 1
+    preset:
+      name: Preset
+      description: >
+        Preset index, used only with `preset_set`, `preset_go`,
+        `preset_clear`.
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 255
+          step: 1
+    duration:
+      name: Duration (seconds)
+      description: >
+        For directional moves: automatically send `stop` after this many
+        seconds. Leave empty to keep moving until you call again with
+        `action: stop`.
+      required: false
+      selector:
+        number:
+          min: 0.1
+          max: 10.0
+          step: 0.1
