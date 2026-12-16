@@ -1,0 +1,39 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "EseeCloud",
+        "description": "Sign in with your EseeCloud / Juan Vision account. The integration polls the vendor cloud for alarm events and snapshots; no local network access to the camera is required.",
+        "data": {
+          "username": "Email / username",
+          "password": "Password"
+        }
+      },
+      "pick_device": {
+        "title": "Choose device",
+        "description": "Your account has multiple devices. Pick the one you want to add. Add others by running Add Integration again.",
+        "data": {
+          "eseeid": "Device"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Failed to log in to EseeCloud",
+      "no_devices": "No devices found on this account"
+    },
+    "abort": {
+      "already_configured": "Device is already configured"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "EseeCloud options",
+        "data": {
+          "scan_interval": "Poll interval (seconds)",
+          "history_days": "History window (days) used on the first fetch"
+        }
+      }
+    }
+  }
+}
