@@ -11,9 +11,9 @@ P2PK / SOUP protocol stack (reverse-engineered, see
 
 ## Features
 
-* **Live camera view** (H.265 → MPEG-TS bridge via `ffmpeg`), streamed
-  directly in the HA dashboard via the `stream` component.
-* **Live snapshots** (JPEG, grabbed from the P2P stream on demand).
+* **Live camera view, HD + SD** — two entities per device (`Live HD` and `Live SD`), matching the two qualities the EseeCloud app offers. Both qualities can be opened simultaneously by different dashboards.
+  H.265 is piped through `ffmpeg` into an MPEG-TS bridge that HA's `stream` component consumes.
+* **Live snapshots** (JPEG, grabbed from the P2P stream on demand, at the entity's quality).
 * **Last-event snapshot** camera (thumbnail of the most recent cloud alarm).
 * **Motion / humanoid / vehicle / pet / package event entities**
   from the cloud alarm feed.

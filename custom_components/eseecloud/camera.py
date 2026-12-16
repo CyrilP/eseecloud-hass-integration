@@ -58,7 +58,23 @@ async def async_setup_entry(
         EseeCloudSnapshotCamera(coordinator, client, entry),
     ]
     if device is not None:
-        entities.append(EseeCloudLiveCamera(device, entry))
+        # Two live entities per device: HD (stream_type=0, main / high-res)
+        # and SD (stream_type=1, sub / low-res).  This matches the two
+        # qualities exposed by the vendor EseeCloud app.  Each has its own
+        # bridge so HD and SD can be opened simultaneously by different
+        # dashboards without interference.
+        for st, label, suffix in (
+            (0, "Live HD", "live_hd"),
+            (1, "Live SD", "live_sd"),
+        ):
+            entities.append(
+                EseeCloudLiveCamera(
+                    device, entry,
+                    stream_type=st,
+                    quality_label=label,
+                    unique_suffix=suffix,
+                )
+            )
     async_add_entities(entities)
 
 
@@ -149,27 +165,40 @@ class EseeCloudSnapshotCamera(CoordinatorEntity[EseeAlarmCoordinator], Camera):
 # ---------------------------------------------------------------------------
 
 class EseeCloudLiveCamera(Camera):
-    """Live cloud-P2P camera.
+    """Live cloud-P2P camera at a given quality (HD / SD).
 
     * ``async_camera_image`` opens a stream, grabs the first I-frame and
       transcodes it to JPEG with ffmpeg.  This may take 1-3 seconds.
     * ``stream_source`` returns the URL of an internal MPEG-TS bridge that
       streams live video to HA's ``stream`` component on demand.  The
-      bridge spawns on first request and auto-tears down after inactivity.
+      bridge spawns on first request and persists while the entity is in
+      use; HA can reconnect any number of times without respawning the
+      P2P relay.
+
+    Two of these entities are created per device, one for the main stream
+    (HD, ``stream_type=0``) and one for the sub stream (SD,
+    ``stream_type=1``).  The P2P relay supports both in parallel, so
+    opening HD does not prevent SD from working (and vice-versa).
     """
 
     _attr_has_entity_name = True
-    _attr_name = "Live"
     _attr_supported_features = CameraEntityFeature.STREAM
 
-    def __init__(self, device, entry: ConfigEntry) -> None:
+    def __init__(
+        self, device, entry: ConfigEntry, *,
+        stream_type: int = 0,
+        quality_label: str = "Live",
+        unique_suffix: str = "live",
+    ) -> None:
         Camera.__init__(self)
         self._device = device
         self._eseeid = str(device.eseeid)
         self._serial_id = device.serial_id
         self._device_password = device.device_password
         self._device_name = entry.data.get(CONF_DEVICE_NAME, self._eseeid)
-        self._attr_unique_id = f"{self._eseeid}_live"
+        self._stream_type = stream_type
+        self._attr_name = quality_label
+        self._attr_unique_id = f"{self._eseeid}_{unique_suffix}"
 
         self._bridge: Optional[_LiveTsBridge] = None
         self._bridge_lock = asyncio.Lock()
@@ -221,7 +250,7 @@ class EseeCloudLiveCamera(Camera):
                 serial_id=self._serial_id,
                 device_password=self._device_password,
             ) as stream:
-                stream.open(channel=0, stream_type=1)
+                stream.open(channel=0, stream_type=self._stream_type)
                 got_key = False
                 for frame in stream.frames(max_frames=20, idle_timeout=8.0):
                     if frame.codec not in ("H264", "H265"):
@@ -260,21 +289,24 @@ class EseeCloudLiveCamera(Camera):
         The bridge is rebuilt only when the underlying pipeline has
         actually died (P2P stream failure, ffmpeg crash, etc.).
         """
+        quality = "HD" if self._stream_type == 0 else "SD"
         async with self._bridge_lock:
             if self._bridge is not None and self._bridge.listener_is_up():
                 return self._bridge.url
             if self._bridge is not None:
-                _LOGGER.info("live bridge: tearing down dead bridge")
+                _LOGGER.info("live bridge [%s]: tearing down dead bridge",
+                              quality)
                 await self.hass.async_add_executor_job(self._bridge.stop)
             self._bridge = _LiveTsBridge(
                 hass=self.hass,
                 eseeid=self._eseeid,
                 serial_id=self._serial_id,
                 device_password=self._device_password,
+                stream_type=self._stream_type,
             )
             ok = await self.hass.async_add_executor_job(self._bridge.start)
             if not ok:
-                _LOGGER.warning("live bridge failed to start")
+                _LOGGER.warning("live bridge [%s] failed to start", quality)
                 self._bridge = None
                 return None
             return self._bridge.url
@@ -317,11 +349,16 @@ class _LiveTsBridge:
     _REPLAY_BYTES = 256 * 1024
 
     def __init__(self, hass: HomeAssistant, *, eseeid: str,
-                 serial_id: str, device_password: str) -> None:
+                 serial_id: str, device_password: str,
+                 stream_type: int = 0) -> None:
         self.hass = hass
         self.eseeid = eseeid
         self.serial_id = serial_id
         self.device_password = device_password
+        self.stream_type = stream_type
+        # Human-readable tag used in log lines so HD vs SD bridges can be
+        # told apart at a glance.
+        self._quality_tag = "HD" if stream_type == 0 else "SD"
         self._stop = threading.Event()
         self._ready = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -370,8 +407,8 @@ class _LiveTsBridge:
         self._port = self._listen_sock.getsockname()[1]
         self._listen_sock.listen(4)
         self._listen_sock.settimeout(1.0)
-        _LOGGER.info("live bridge: python listener on 127.0.0.1:%d",
-                      self._port)
+        _LOGGER.info("live bridge [%s]: python listener on 127.0.0.1:%d",
+                      self._quality_tag, self._port)
 
         self._stop.clear()
         self._ready.clear()
@@ -381,8 +418,8 @@ class _LiveTsBridge:
         self._thread.start()
 
         if not self._ready.wait(timeout=ready_timeout):
-            _LOGGER.warning("live bridge: pipeline not ready in %.1fs",
-                             ready_timeout)
+            _LOGGER.warning("live bridge [%s]: pipeline not ready in %.1fs",
+                             self._quality_tag, ready_timeout)
             self.stop()
             return False
         return True
@@ -453,15 +490,16 @@ class _LiveTsBridge:
             except Exception as err:  # noqa: BLE001
                 _LOGGER.warning("live feeder error: %s", err)
 
-        # 1. Open P2P stream
+        # 1. Open P2P stream at the configured quality
         try:
             stream = CloudLiveStream(
                 eseeid=self.eseeid, serial_id=self.serial_id,
                 device_password=self.device_password,
             )
-            stream.open(channel=0, stream_type=1)
+            stream.open(channel=0, stream_type=self.stream_type)
         except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("live bridge open failed: %s", err)
+            _LOGGER.warning("live bridge [%s] open failed: %s",
+                             self._quality_tag, err)
             return
 
         feeder = threading.Thread(target=_feed_loop,
@@ -471,14 +509,14 @@ class _LiveTsBridge:
 
         # 2. Wait for first keyframe
         if not got_key.wait(timeout=15.0):
-            _LOGGER.warning("live bridge: no keyframe in 15s, aborting")
+            _LOGGER.warning("live bridge [%s]: no keyframe in 15s, aborting", self._quality_tag)
             self._stop.set()
             try: stream.close()
             except Exception: pass
             return
         ready_to_spawn.wait(timeout=5.0)
-        _LOGGER.info("live bridge: prebuf ready (%d bytes), spawning ffmpeg",
-                      len(prebuf))
+        _LOGGER.info("live bridge [%s]: prebuf ready (%d bytes), spawning ffmpeg",
+                      self._quality_tag, len(prebuf))
 
         # 3. Spawn ffmpeg writing MPEG-TS to STDOUT (not TCP).
         #
@@ -528,10 +566,10 @@ class _LiveTsBridge:
         try:
             proc.stdin.write(prebuf_snapshot)
             proc.stdin.flush()
-            _LOGGER.info("live bridge: primed ffmpeg stdin with %d bytes",
-                          len(prebuf_snapshot))
+            _LOGGER.info("live bridge [%s]: primed ffmpeg stdin with %d bytes",
+                          self._quality_tag, len(prebuf_snapshot))
         except (BrokenPipeError, OSError) as err:
-            _LOGGER.warning("live bridge: failed to prime ffmpeg: %s", err)
+            _LOGGER.warning("live bridge [%s]: failed to prime ffmpeg: %s", self._quality_tag, err)
             self._stop.set()
             return
 
@@ -561,13 +599,13 @@ class _LiveTsBridge:
             time.sleep(0.05)
 
         self._ready.set()
-        _LOGGER.info("live bridge: ready on :%d (replay buf=%d bytes)",
-                      self._port,
+        _LOGGER.info("live bridge [%s]: ready on :%d (replay buf=%d bytes)",
+                      self._quality_tag, self._port,
                       self._buffer and len(self._buffer) or 0)
 
         # 8. Wait for feeder or stop
         feeder.join()
-        _LOGGER.info("live bridge: feeder done (proc.poll=%s)", proc.poll())
+        _LOGGER.info("live bridge [%s]: feeder done (proc.poll=%s)", self._quality_tag, proc.poll())
 
         self._stop.set()
         try: proc.stdin.close()
@@ -576,7 +614,7 @@ class _LiveTsBridge:
         except Exception: pass
         try: stream.close()
         except Exception: pass
-        _LOGGER.info("live bridge: stopped")
+        _LOGGER.info("live bridge [%s]: stopped", self._quality_tag)
 
     # ------------------------------------------------------------------
     # stdout pump: read MPEG-TS bytes from ffmpeg, broadcast to clients
@@ -613,14 +651,14 @@ class _LiveTsBridge:
                             try: c.sock.close()
                             except Exception: pass
                     _LOGGER.info(
-                        "live bridge: %d client(s) disconnected, %d remain",
-                        len(dead), len(self._clients),
+                        "live bridge [%s]: %d client(s) disconnected, %d remain",
+                        self._quality_tag, len(dead), len(self._clients),
                     )
         except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("live bridge: stdout pump error: %s", err)
+            _LOGGER.warning("live bridge [%s]: stdout pump error: %s", self._quality_tag, err)
         finally:
             self._stop.set()
-            _LOGGER.info("live bridge: stdout pump done")
+            _LOGGER.info("live bridge [%s]: stdout pump done", self._quality_tag)
 
     # ------------------------------------------------------------------
     # accept loop: receive HA TCP connections, send replay buffer, register
@@ -649,8 +687,8 @@ class _LiveTsBridge:
                 if replay:
                     client_sock.sendall(replay)
             except (BrokenPipeError, ConnectionResetError, OSError) as err:
-                _LOGGER.info("live bridge: client dropped during replay: %s",
-                              err)
+                _LOGGER.info("live bridge [%s]: client dropped during replay: %s",
+                              self._quality_tag, err)
                 try: client_sock.close()
                 except Exception: pass
                 continue
@@ -658,11 +696,11 @@ class _LiveTsBridge:
             with self._clients_lock:
                 self._clients.append(c)
             _LOGGER.info(
-                "live bridge: client %s connected, sent %d bytes replay, "
+                "live bridge [%s]: client %s connected, sent %d bytes replay, "
                 "%d client(s) total",
-                addr, len(replay), len(self._clients),
+                self._quality_tag, addr, len(replay), len(self._clients),
             )
-        _LOGGER.info("live bridge: accept loop done")
+        _LOGGER.info("live bridge [%s]: accept loop done", self._quality_tag)
 
 
 # Lightweight holder; keeps the per-client sock + any state we add later
