@@ -251,9 +251,27 @@ class EseeCloudLiveCamera(Camera):
         """Return the URL of a locally-listening MPEG-TS server that bridges
         the P2P stream.  Spawns on first call and blocks until the ffmpeg
         TCP listener is actually bound, so HA's stream worker never sees a
-        connection-refused."""
+        connection-refused.
+
+        If a previous bridge is still alive but its listener has died
+        (ffmpeg crashed, P2P stream ended, listener accepted-and-closed),
+        tear it down and build a fresh one.
+        """
         async with self._bridge_lock:
-            if self._bridge is None or not self._bridge.alive:
+            # Reuse only if the bridge is both alive AND its TCP listener is
+            # still accepting (the "accept-then-close" MPEG-TS listener dies
+            # after HA disconnects even once).
+            reusable = (
+                self._bridge is not None
+                and self._bridge.alive
+                and await self.hass.async_add_executor_job(
+                    self._bridge.listener_is_up
+                )
+            )
+            if not reusable:
+                if self._bridge is not None:
+                    _LOGGER.info("live bridge: tearing down stale bridge")
+                    await self.hass.async_add_executor_job(self._bridge.stop)
                 self._bridge = _LiveTsBridge(
                     hass=self.hass,
                     eseeid=self._eseeid,
@@ -298,7 +316,10 @@ class _LiveTsBridge:
     def url(self) -> str:
         if self._port is None:
             raise RuntimeError("bridge not started")
-        return f"tcp://127.0.0.1:{self._port}?listen=0"
+        # HA's stream worker (pyav/ffmpeg) connects to this TCP endpoint.
+        # No ``?listen=0`` suffix: that's not a standard libav option and
+        # some ffmpeg versions parse it as part of the hostname.
+        return f"tcp://127.0.0.1:{self._port}"
 
     @property
     def alive(self) -> bool:
@@ -394,6 +415,34 @@ class _LiveTsBridge:
             try: self._proc.terminate()
             except Exception: pass
 
+    def listener_is_up(self) -> bool:
+        """True iff ffmpeg is still LISTENing on our port (not yet accepted,
+        or re-listening).  MPEG-TS over ``-listen 1`` only accepts a *single*
+        client, so after HA has already connected once, this will return
+        False and the bridge needs a rebuild.
+
+        Non-destructive: checks ``/proc/net/tcp`` for socket state
+        ``0A`` (TCP_LISTEN) on our port, which does not consume the single
+        accept slot that ``-listen 1`` grants.
+        """
+        if self._port is None or self._proc is None:
+            return False
+        if self._proc.poll() is not None:
+            return False
+        port_hex = f"{self._port:04X}"
+        try:
+            with open("/proc/net/tcp", "r") as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 4 and parts[3] == "0A" \
+                            and parts[1].endswith(":" + port_hex):
+                        return True
+        except OSError:
+            # /proc not readable (shouldn't happen in HA container).
+            # Conservative: assume down so we rebuild.
+            return False
+        return False
+
     def _run(self) -> None:
         import subprocess
 
@@ -407,12 +456,19 @@ class _LiveTsBridge:
         # possible after the first byte lands on stdin, which is what HA's
         # stream worker is waiting on.
         prebuf = bytearray()
+        prebuf_lock = threading.Lock()
         got_key = threading.Event()
+        ready_to_spawn = threading.Event()
+        # Collect at least these many frames (one keyframe + N P-frames) before
+        # spawning ffmpeg, so the first byte that reaches HA's stream worker
+        # is a complete demuxable TS segment, not just a header.
+        PREBUF_MIN_FRAMES = 12   # ~0.85 s at 14 fps
         proc = None
         stream = None
 
         def _feed_loop() -> None:
             nonlocal proc
+            frames_seen = 0
             try:
                 for frame in stream.frames(idle_timeout=15.0):
                     if self._stop.is_set():
@@ -422,19 +478,30 @@ class _LiveTsBridge:
                     if not got_key.is_set():
                         if frame.frame_type != 1:
                             continue
-                        prebuf.extend(frame.data)
+                        with prebuf_lock:
+                            prebuf.extend(frame.data)
                         got_key.set()
+                        frames_seen = 1
                         continue
-                    # After the first keyframe, if proc is up, pump
-                    if proc is not None and proc.stdin is not None:
+                    # Still prebuffering?
+                    if proc is None:
+                        with prebuf_lock:
+                            prebuf.extend(frame.data)
+                        frames_seen += 1
+                        if frames_seen >= PREBUF_MIN_FRAMES:
+                            ready_to_spawn.set()
+                        continue
+                    # ffmpeg is up — write directly to stdin
+                    if proc.stdin is not None:
                         try:
                             proc.stdin.write(frame.data)
                             proc.stdin.flush()
                         except (BrokenPipeError, OSError):
+                            _LOGGER.info(
+                                "live feeder: ffmpeg stdin closed (HA "
+                                "disconnected?), exiting",
+                            )
                             break
-                    else:
-                        # ffmpeg not ready yet; keep buffering
-                        prebuf.extend(frame.data)
             except Exception as err:  # noqa: BLE001
                 _LOGGER.warning("live feeder error: %s", err)
 
@@ -461,16 +528,32 @@ class _LiveTsBridge:
             except Exception: pass
             return
 
+        # Wait for the prebuffer to accumulate enough P-frames so HA's stream
+        # worker gets a demuxable MPEG-TS the moment it connects.  Capped so
+        # we don't stall forever on a stalled stream.
+        ready_to_spawn.wait(timeout=5.0)
+        _LOGGER.info("live bridge: prebuf ready (%d bytes), spawning ffmpeg",
+                      len(prebuf))
+
         # Now spawn ffmpeg — writing the prebuffered keyframe into stdin
         # before and after Popen ensures ffmpeg sees data immediately and
         # opens its output socket.
+        # NOTE: ffmpeg 8.x (Lavf63+) refuses to mux MPEG-TS without PTS/DTS;
+        # it fails with "first pts and dts value must be set".  Feeding
+        # ``-r 14`` on the INPUT side makes libavformat synthesize timestamps
+        # from the frame rate, which produces a clean monotonically-increasing
+        # TS.  Keep ``-use_wallclock_as_timestamps 1`` as well as a belt-and-
+        # braces for live frame arrival.
         self._proc = subprocess.Popen(
             [
                 "ffmpeg", "-hide_banner", "-loglevel", "warning",
-                "-fflags", "+nobuffer+discardcorrupt", "-flags", "low_delay",
+                "-fflags", "+nobuffer+discardcorrupt+genpts",
+                "-flags", "low_delay",
                 "-use_wallclock_as_timestamps", "1",
-                "-f", "hevc", "-framerate", "14", "-i", "pipe:0",
+                "-r", "14",
+                "-f", "hevc", "-i", "pipe:0",
                 "-c:v", "copy", "-an",
+                "-flush_packets", "1",
                 "-listen", "1",
                 "-f", "mpegts",
                 f"tcp://127.0.0.1:{self._port}",
@@ -478,24 +561,69 @@ class _LiveTsBridge:
             stdin=subprocess.PIPE, stderr=subprocess.PIPE,
         )
         proc = self._proc
+
+        # CRITICAL: drain ffmpeg stderr in a background thread, otherwise its
+        # ~64KB pipe buffer fills up and ffmpeg blocks writing to it, which
+        # freezes the whole pipeline.  Log every line at DEBUG and surface
+        # errors at WARNING so we actually see them.
+        def _stderr_drain() -> None:
+            try:
+                for raw in iter(proc.stderr.readline, b""):
+                    line = raw.decode("utf-8", "replace").rstrip()
+                    if not line:
+                        continue
+                    low = line.lower()
+                    if "error" in low or "invalid" in low or "fail" in low:
+                        _LOGGER.warning("ffmpeg: %s", line)
+                    else:
+                        _LOGGER.debug("ffmpeg: %s", line)
+            except Exception:
+                pass
+        threading.Thread(target=_stderr_drain,
+                          name=f"esee-ffmpeg-stderr-{self.eseeid}",
+                          daemon=True).start()
+
+        with prebuf_lock:
+            prebuf_snapshot = bytes(prebuf)
+            prebuf.clear()
         try:
-            proc.stdin.write(bytes(prebuf))
+            proc.stdin.write(prebuf_snapshot)
             proc.stdin.flush()
+            _LOGGER.info("live bridge: primed ffmpeg stdin with %d bytes",
+                          len(prebuf_snapshot))
         except (BrokenPipeError, OSError) as err:
             _LOGGER.warning("live bridge: failed to prime ffmpeg stdin: %s", err)
 
         # Wait for ffmpeg to bind its MPEG-TS TCP listener by polling
         # /proc/net/tcp.  Small spin is fine; ffmpeg typically binds within
         # a few hundred ms once stdin data is available.
-        if self._wait_for_bind(timeout=10.0):
-            self._listener_ready.set()
-        else:
+        if not self._wait_for_bind(timeout=10.0):
             _LOGGER.warning("live bridge: ffmpeg did not bind TCP listener in 10s")
+            if proc.poll() is not None:
+                _LOGGER.warning("live bridge: ffmpeg exited early rc=%s",
+                                proc.returncode)
+            # don't set _listener_ready; start() will time out
+        else:
+            # Port is open, but ffmpeg hasn't necessarily produced any MPEG-TS
+            # bytes yet (it may still be parsing input to establish mux rate /
+            # PCR).  HA's stream worker connects instantly and expects data
+            # immediately — if ffmpeg accepts the TCP connection but takes
+            # 2+ seconds to send its first PAT/PMT, HA throws "Invalid data
+            # found when processing input" and gives up.
+            #
+            # So after the listener is up, pump another ~2 s of input into
+            # ffmpeg's stdin to make sure it's "warm" before we tell HA the
+            # URL is ready.  The feeder thread is responsible for the pumping;
+            # we just wait a short time.
+            time.sleep(2.0)
+            self._listener_ready.set()
+            _LOGGER.info("live bridge: ffmpeg listener ready & warmed on :%d",
+                          self._port)
 
         # Feeder thread continues writing new frames to proc.stdin now.
         # Wait until feeder exits or we're told to stop.
         feeder.join()
-        _LOGGER.info("live bridge: feeder done")
+        _LOGGER.info("live bridge: feeder done (proc.poll=%s)", proc.poll())
 
         self._stop.set()
         try: proc.stdin.close()
