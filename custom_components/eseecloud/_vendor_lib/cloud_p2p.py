@@ -223,9 +223,25 @@ PTZ_ACTIONS: dict[str, int] = {
     "preset_clear": 15,
 }
 
+# ---------------------------------------------------------------------------
+# Playback (SD-card recording replay) commands
+# ---------------------------------------------------------------------------
+P2PK_CMD_PLAYBACK = 40      # client → server: all playback control (sub 1..5)
+P2PK_CMD_PLAYBACK_ACK = 41  # server → client: playback responses
+
+# cmd=40 subcommands (first u32 of body)
+PLAYBACK_SUB_SEARCH = 1   # list records in a (UTC) day window → response has
+                          # 52-B body + N × 20-B record trailer
+PLAYBACK_SUB_STOP = 2     # stop current playback
+PLAYBACK_SUB_REFINE = 3   # refine to an 8-hour window → starts streaming
+                          # the first matching clip in that window
+PLAYBACK_SUB_START = 4    # (optional) explicit start; vendor also sends this
+                          # but refine alone is sufficient
+PLAYBACK_SUB_SEEK = 5     # seek within the current playback
+
 
 def _build_p2pk(api_cmd: int, req_ctr: int, body: bytes,
-                api_result: int = 0) -> bytes:
+                 api_result: int = 0) -> bytes:
     hdr = struct.pack("<4sIIIiI", _P2PK_MAGIC, 1, req_ctr, api_cmd,
                        api_result, len(body))
     return hdr + body
@@ -330,12 +346,34 @@ class MediaFrame:
     data: bytes = field(repr=False)
 
 
+_NUMERIC_CODEC_MAP = {
+    # Vendor MARF codec IDs observed during playback streams (SD-card replay).
+    # Live streams use ASCII "H264"/"H265"/"AAC1" in the codec field, but
+    # playback uses single-byte numeric IDs with the rest of the field zero.
+    0x0F: "H265",   # playback HEVC video
+    0x0E: "H264",   # playback H.264 video (not confirmed but by analogy)
+    0x08: "AAC1",   # playback AAC audio (not confirmed)
+    0x05: "G711A",  # playback G.711 a-law (not confirmed)
+    0x06: "G711U",  # playback G.711 u-law (not confirmed)
+}
+
+
 def _parse_marf(buf: bytes, offset: int) -> tuple[MediaFrame, int]:
     hdr = buf[offset:offset + 64]
     frame_size = struct.unpack("<I", hdr[12:16])[0]
     frame_type = struct.unpack("<I", hdr[24:28])[0]
     channel = struct.unpack("<I", hdr[28:32])[0]
-    codec = hdr[32:40].rstrip(b"\x00").decode("ascii", errors="replace")
+    codec_raw = hdr[32:40]
+    # Live streams: ASCII tag like "H264".  Playback streams: single byte at
+    # offset 32 with numeric codec ID (0x0f = H.265, 0x0e = H.264, …).
+    codec_ascii = codec_raw.rstrip(b"\x00").decode("ascii", errors="replace")
+    if len(codec_ascii) == 1 and ord(codec_ascii) in _NUMERIC_CODEC_MAP:
+        codec = _NUMERIC_CODEC_MAP[ord(codec_ascii)]
+    elif codec_ascii and codec_ascii.isprintable():
+        codec = codec_ascii
+    else:
+        # Fallback: look at first byte as numeric ID
+        codec = _NUMERIC_CODEC_MAP.get(codec_raw[0], codec_ascii)
     fps = struct.unpack("<I", hdr[40:44])[0]
     width = struct.unpack("<I", hdr[44:48])[0]
     height = struct.unpack("<I", hdr[48:52])[0]
@@ -765,3 +803,320 @@ class CloudP2PControl:
             }
         _LOG.warning("probe_capabilities: no reply in %.1fs", timeout)
         return {"ptz": False}
+
+
+# ---------------------------------------------------------------------------
+# Playback (SD-card recording replay)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class PlaybackRecord:
+    """A single motion-triggered recording on the camera's SD card.
+
+    Returned by :meth:`PlaybackSession.list_recordings`.  Pass the
+    ``start_time`` to :meth:`PlaybackSession.download_clip` to fetch it.
+    """
+    start_time: int   # unix timestamp (UTC)
+    end_time: int     # unix timestamp (UTC)
+    record_type: int  # 2 = motion detection on our hardware
+    raw: bytes = field(default=b"", repr=False)
+
+    @property
+    def duration(self) -> int:
+        return self.end_time - self.start_time
+
+
+class PlaybackSession:
+    """Short-lived P2P session to list and download SD-card recordings.
+
+    Usage::
+
+        with PlaybackSession(eseeid, serial_id, device_password) as p:
+            recs = p.list_recordings(start_utc, end_utc)
+            # pick one
+            with open('/tmp/clip.h265', 'wb') as f:
+                for frame in p.stream_clip(recs[0], max_seconds=30):
+                    if frame.codec == 'H265':
+                        f.write(frame.data)
+
+    The protocol is:
+
+    1. ``cmd=40 subcmd=1`` SEARCH with start/end unix timestamps → device
+       responds with a 52-byte activity bitmap plus a trailer of 20-byte
+       records (flag, type, start_ts, end_ts, reserved).
+    2. ``cmd=40 subcmd=3`` REFINE with an 8-hour window containing the
+       record of interest → device immediately starts streaming MARF frames
+       for the first matching clip in that window.
+
+    Note: playback frames use *numeric* codec IDs (``0x0f`` = H.265) in
+    the MARF header instead of the ASCII ``"H264"``/``"H265"`` tags used
+    by live streams.  Our parser handles both.
+    """
+
+    def __init__(
+        self,
+        eseeid: str,
+        serial_id: str,
+        device_password: str,
+        *,
+        device_user: str = "admin",
+    ) -> None:
+        self.eseeid = eseeid
+        self.serial_id = serial_id
+        self.device_password = device_password
+        self.device_user = device_user
+        self._ctrl: Optional[CloudP2PControl] = None
+
+    def open(self) -> None:
+        if self._ctrl is not None:
+            raise RuntimeError("already open")
+        self._ctrl = CloudP2PControl(
+            eseeid=self.eseeid, serial_id=self.serial_id,
+            device_password=self.device_password, device_user=self.device_user,
+        )
+        self._ctrl.open()
+
+    def close(self) -> None:
+        if self._ctrl is not None:
+            try:
+                self._ctrl.close()
+            finally:
+                self._ctrl = None
+
+    def __enter__(self) -> "PlaybackSession":
+        self.open()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    # ------------------------------------------------------------------
+    # List recordings
+    # ------------------------------------------------------------------
+    def list_recordings(
+        self, start_utc: int, end_utc: int, *,
+        channel: int = 0, max_results: int = 5000,
+        timeout: float = 8.0,
+    ) -> list[PlaybackRecord]:
+        """Return the list of recordings on the SD card within the given
+        UTC timestamp window.
+
+        ``start_utc`` and ``end_utc`` should typically bracket a day in UTC
+        (midnight to midnight -1 s).  The device appears to limit search
+        granularity to roughly 24-hour windows.
+        """
+        if self._ctrl is None:
+            raise RuntimeError("session not open")
+        ws = self._ctrl._media_ws
+        sess = self._ctrl._sess
+        assert ws is not None and sess is not None
+
+        body = bytearray(52)
+        struct.pack_into("<I", body, 0, PLAYBACK_SUB_SEARCH)
+        struct.pack_into("<I", body, 8, 1)
+        struct.pack_into("<I", body, 24, 15)
+        struct.pack_into("<I", body, 32, int(start_utc))
+        struct.pack_into("<I", body, 36, int(end_utc))
+        struct.pack_into("<I", body, 40, channel + 1)
+        struct.pack_into("<I", body, 48, int(max_results))
+
+        req_ctr = random.randint(0x10000000, 0x7FFFFFFF)
+        api_pkt = _build_p2pk(P2PK_CMD_PLAYBACK, req_ctr, bytes(body))
+        ws.send_binary(_build_iot(
+            IOT_DATA_PRIOR, sess.sid, api_pkt, tick=sess.bump(),
+        ))
+        _LOG.info("playback SEARCH ch=%d window=%d..%d",
+                   channel, start_utc, end_utc)
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            data = _recv(ws, timeout=1.0)
+            if data is None:
+                continue
+            parsed = _parse_iot(data)
+            if not parsed:
+                continue
+            cmd, _, _, _, payload, _ = parsed
+            if cmd == IOT_PING:
+                ws.send_binary(_build_iot(
+                    IOT_PONG, sess.sid, payload, tick=0,
+                ))
+                continue
+            if cmd != IOT_DATA_PRIOR or payload[:4] != _P2PK_MAGIC:
+                continue
+            api_cmd = struct.unpack("<I", payload[12:16])[0]
+            if api_cmd != P2PK_CMD_PLAYBACK_ACK:
+                continue
+            body_len = struct.unpack("<I", payload[20:24])[0]
+            resp_body = payload[24:24 + body_len]
+            if len(resp_body) < 4:
+                continue
+            sub = struct.unpack("<I", resp_body[:4])[0]
+            if sub != PLAYBACK_SUB_SEARCH:
+                continue
+            trailer = payload[24 + body_len:]
+            records: list[PlaybackRecord] = []
+            for i in range(0, len(trailer) - 19, 20):
+                rec = trailer[i:i + 20]
+                _flag, rec_type, s, e, _rsv = struct.unpack("<IIIII", rec)
+                if s == 0 and e == 0:
+                    continue
+                records.append(PlaybackRecord(
+                    start_time=s, end_time=e, record_type=rec_type, raw=rec,
+                ))
+            _LOG.info("playback SEARCH -> %d records", len(records))
+            return records
+        _LOG.warning("playback SEARCH: no reply in %.1fs", timeout)
+        return []
+
+    # ------------------------------------------------------------------
+    # Stream a clip
+    # ------------------------------------------------------------------
+    def stream_clip(
+        self, record: PlaybackRecord, *,
+        channel: int = 0, max_seconds: float = 60.0,
+        idle_timeout: float = 10.0,
+    ) -> Iterator[MediaFrame]:
+        """Yield :class:`MediaFrame` objects for the recording that starts
+        at ``record.start_time``.
+
+        Internally this issues ``cmd=40 subcmd=3 REFINE`` with an 8-hour
+        window beginning at ``record.start_time``; the device then streams
+        MARF frames containing the H.265 (or H.264) bitstream.
+
+        Playback streams until either ``max_seconds`` of wall-clock time
+        elapses or the device stops sending frames for ``idle_timeout``
+        seconds, whichever comes first.
+        """
+        if self._ctrl is None:
+            raise RuntimeError("session not open")
+        ws = self._ctrl._media_ws
+        sess = self._ctrl._sess
+        assert ws is not None and sess is not None
+
+        body = bytearray(52)
+        struct.pack_into("<I", body, 0, PLAYBACK_SUB_REFINE)
+        struct.pack_into("<I", body, 8, 1)
+        struct.pack_into("<I", body, 24, 15)
+        struct.pack_into("<I", body, 32, int(record.start_time))
+        struct.pack_into("<I", body, 36, int(record.start_time) + 28800)
+        struct.pack_into("<I", body, 44, 0xFFFFFFFF)
+        struct.pack_into("<I", body, 48, 0xFFFFFFFF)
+
+        req_ctr = random.randint(0x10000000, 0x7FFFFFFF)
+        api_pkt = _build_p2pk(P2PK_CMD_PLAYBACK, req_ctr, bytes(body))
+        ws.send_binary(_build_iot(
+            IOT_DATA_PRIOR, sess.sid, api_pkt, tick=sess.bump(),
+        ))
+        _LOG.info(
+            "playback REFINE ts=%d (triggers streaming)", record.start_time,
+        )
+
+        # Reuse CloudLiveStream.frames() for MARF reassembly — same wire
+        # format as live streams.  Build a transient CloudLiveStream shell
+        # that points at our already-open websockets.
+        fake = CloudLiveStream.__new__(CloudLiveStream)
+        fake._media_ws = ws
+        fake._sess = sess
+        fake._sig_ws = self._ctrl._sig_ws
+        fake._opened_channel = channel
+        fake._opened_stream_type = 0
+
+        deadline = time.monotonic() + max_seconds
+        for frame in fake.frames(idle_timeout=idle_timeout):
+            yield frame
+            if time.monotonic() > deadline:
+                _LOG.info("playback stream: max_seconds=%.1f reached",
+                           max_seconds)
+                try:
+                    stop_body = bytearray(52)
+                    struct.pack_into("<I", stop_body, 0, PLAYBACK_SUB_STOP)
+                    stop_pkt = _build_p2pk(
+                        P2PK_CMD_PLAYBACK,
+                        random.randint(0x10000000, 0x7FFFFFFF),
+                        bytes(stop_body),
+                    )
+                    ws.send_binary(_build_iot(
+                        IOT_DATA_PRIOR, sess.sid, stop_pkt,
+                        tick=sess.bump(),
+                    ))
+                except Exception:
+                    pass
+                break
+
+    # ------------------------------------------------------------------
+    # Convenience: download a clip to an MP4 file
+    # ------------------------------------------------------------------
+    def download_clip(
+        self, record: PlaybackRecord, output_path: str, *,
+        channel: int = 0, max_seconds: Optional[float] = None,
+        idle_timeout: float = 10.0,
+    ) -> dict:
+        """Download a clip to ``output_path`` as an MP4 file.
+
+        Spawns ffmpeg to mux the raw HEVC/H.264 bitstream into MP4.
+        Returns a dict with ``frames``, ``bytes_raw``, ``bytes_out``,
+        ``duration_sec``.
+
+        ``max_seconds`` defaults to ``record.duration + 5`` so the whole
+        clip is captured without wasting time waiting after it ends.
+        """
+        if max_seconds is None:
+            max_seconds = float(record.duration) + 5.0
+
+        import subprocess
+        import tempfile
+
+        tmp_raw = tempfile.NamedTemporaryFile(
+            suffix=".h265", delete=False,
+        ).name
+        try:
+            n_video = 0
+            bytes_raw = 0
+            codec = "H265"
+            t0 = time.monotonic()
+            with open(tmp_raw, "wb") as f:
+                for frame in self.stream_clip(
+                    record, channel=channel,
+                    max_seconds=max_seconds, idle_timeout=idle_timeout,
+                ):
+                    if frame.codec in ("H264", "H265"):
+                        codec = frame.codec
+                        f.write(frame.data)
+                        n_video += 1
+                        bytes_raw += len(frame.data)
+            elapsed = time.monotonic() - t0
+
+            if bytes_raw == 0:
+                raise RuntimeError("no video frames received")
+
+            fmt = "hevc" if codec == "H265" else "h264"
+            # Assume 14 fps for PTS synthesis; real framerate in MARF
+            # header varies but 14 matches our hardware's typical output.
+            r = subprocess.run(
+                [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-r", "14", "-f", fmt, "-i", tmp_raw,
+                    "-c:v", "copy", output_path,
+                ],
+                capture_output=True,
+            )
+            if r.returncode != 0:
+                raise RuntimeError(
+                    f"ffmpeg mux failed: {r.stderr.decode('utf-8', 'replace')[:300]}"
+                )
+            import os
+            bytes_out = os.path.getsize(output_path)
+            return {
+                "frames": n_video,
+                "bytes_raw": bytes_raw,
+                "bytes_out": bytes_out,
+                "duration_sec": elapsed,
+                "codec": codec,
+            }
+        finally:
+            try:
+                import os
+                os.unlink(tmp_raw)
+            except OSError:
+                pass

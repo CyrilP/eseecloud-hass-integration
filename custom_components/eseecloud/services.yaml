@@ -78,3 +78,95 @@ ptz_move:
           min: 0.1
           max: 10.0
           step: 0.1
+
+download_clip:
+  name: Download clip
+  description: >
+    Download a motion-triggered recording from the camera's SD card and
+    save it as an MP4 file.  Returns a response dict with the number of
+    frames, file size, and the actual record's start/end timestamps.
+  fields:
+    eseeid:
+      name: EseeCloud device ID
+      description: The device's eseeid (visible in Settings → Devices).
+      required: true
+      example: "1234567890"
+      selector:
+        text:
+    start_time:
+      name: Clip start (unix timestamp or datetime)
+      description: >
+        Start time of the clip to download, as either a unix timestamp
+        (seconds) or an HA datetime.  The service will find the nearest
+        recording within ±30 seconds.
+      required: true
+      selector:
+        datetime:
+    output_path:
+      name: Output path
+      description: >
+        Where to save the MP4 file (full path, inside HA's filesystem).
+        Common choice is `/config/www/clip.mp4` so it's HTTP-accessible
+        at `/local/clip.mp4`.
+      required: true
+      example: "/config/www/last_motion.mp4"
+      selector:
+        text:
+    channel:
+      name: Channel
+      description: Channel number (0-based). Multi-camera NVRs only.
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 63
+          step: 1
+    max_seconds:
+      name: Max seconds
+      description: >
+        Maximum wall-clock seconds to spend downloading.  Default is
+        clip duration + 5 s.  Raise this for long clips over slow P2P
+        relays; lower it to abort quickly on errors.
+      required: false
+      selector:
+        number:
+          min: 1
+          max: 300
+          step: 1
+
+list_recordings:
+  name: List SD-card recordings
+  description: >
+    Returns the list of motion-triggered recordings on the camera's SD
+    card for a given time window (default: today, UTC).  Each entry
+    contains start/end unix timestamps and duration.
+  fields:
+    eseeid:
+      name: EseeCloud device ID
+      description: The device's eseeid.
+      required: true
+      example: "1234567890"
+      selector:
+        text:
+    start_time:
+      name: Window start (unix timestamp or datetime)
+      description: >
+        Start of the search window.  Defaults to today 00:00 UTC.
+      required: false
+      selector:
+        datetime:
+    end_time:
+      name: Window end (unix timestamp or datetime)
+      description: >
+        End of the search window.  Defaults to today 23:59 UTC.
+      required: false
+      selector:
+        datetime:
+    channel:
+      name: Channel
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 63
+          step: 1

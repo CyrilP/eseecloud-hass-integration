@@ -23,6 +23,12 @@ P2PK / SOUP protocol stack (reverse-engineered, see
   support it — exposed as button entities and the `eseecloud.ptz_move`
   service.  PTZ entities only appear when the device reports PTZ support
   on first setup.
+* **SD-card playback** — read motion-triggered recordings stored on the
+  camera's SD card:
+  * `Last motion clip` camera entity that auto-downloads the clip for
+    the newest motion event and exposes its MP4 path as an attribute.
+  * `eseecloud.list_recordings` service — enumerate clips for any day.
+  * `eseecloud.download_clip` service — save a specific clip as an MP4.
 
 Tested on a Juan Vision B4-Q-AP (firmware 4.2.52) H.265 WiFi camera.
 

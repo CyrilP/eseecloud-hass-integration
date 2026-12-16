@@ -1049,10 +1049,10 @@ exports:
 ```
 <CM>  ConnectManager::Connect(uid="EXAMPLE_ESEEID",
                               sn="JAB1D8EXAMPLE_ESEEID",
-                              verify="EXAMPLE_VERIFY_BASE64_LONG")
+                              verify="ZCI6Fg04I4M5A1wRNZAdZ6/w17Z0iYSAuvbsYkb3J9pK2ql89TDDq3XRfeV+HCu2OKq+gjzBekHpVsIRVJ+1Cg==")
 
 AES-decrypting that verify with VERIFY_AES_KEY yields:
-    "EXAMPLE_TIMESTAMP&admin&EXAMPLE_HASH_32_HEX_CHARS_PLACEHOLDE&"
+    "1797351545&admin&EXAMPLE_HASH_32_HEX_CHARS_PLACEHOLDE&"
 
 <P2P> proc_auth_req  user="admin"  pwd="EXAMPLE_HASH_32_HEX_CHARS_PLACEHOLDE"
 ```
@@ -1215,61 +1215,123 @@ Public helper module: `eseecloud.cloud_p2p.CloudLiveStream` — a context
 manager that encapsulates the whole signaling / login / open-stream
 dance.  See docstring + §12.3 for the flow.
 
-## 14. PTZ support (shipped in integration v2.2)
+## 15. SD-card playback protocol (shipped in integration v2.5)
 
-PTZ (Pan / Tilt / Zoom) is a P2PK cmd=20 with a 16-byte body:
+Cameras with an inserted SD card record 7-30 s clips on motion detection.
+The EseeCloud app lets you browse and replay these clips.  This section
+documents how the vendor app does it, so the integration can do the same.
+
+### Wire protocol
+
+Playback uses P2PK commands **40** (client → server) and **41** (server → client).
+All request bodies are **52 bytes**; the first `uint32 LE` is the subcommand:
+
+| subcmd | Name | Direction | Purpose |
+|--------|------|-----------|---------|
+| 1 | SEARCH | C→S | List records in a UTC day window |
+| 2 | STOP | C→S | Stop current playback |
+| 3 | REFINE | C→S | Narrow to an 8-hour window — **also triggers streaming** |
+| 4 | START | C→S | Explicit start (optional; REFINE alone is sufficient) |
+| 5 | SEEK | C→S | Seek within current playback |
+
+### SEARCH (sub 1) request body (52 B)
+
+| Offset | Size | Field | Notes |
+|--------|------|-------|-------|
+| 0 | 4 | subcmd (= 1) | |
+| 8 | 4 | flag? | Observed = 1 |
+| 24 | 4 | flag? | Observed = 15 (0x0f) |
+| 32 | 4 | `start_unix` | UTC midnight of day of interest |
+| 36 | 4 | `end_unix` | UTC midnight − 1 s of same day |
+| 40 | 4 | `channel + 1` | 1 = channel 0 |
+| 48 | 4 | `max_results` | 5000 observed |
+
+Other offsets are zero or uninitialised stack (log leaks).
+
+### SEARCH response body (52 B) + trailer (20 B × N)
+
+The 52-byte body contains a "activity bitmap" (18 × uint16 slots over 24 h) that's
+mostly useful as a visual summary.  The **real data** is the trailer immediately
+following the P2PK body:
 
 ```
-uint32 LE  channel     (0-based, usually 0)
-uint32 LE  action      (see table below)
-uint32 LE  param1      (speed 3-8 for moves, preset index for preset_*)
-uint32 LE  param2      (reserved, 0)
+struct record {
+    uint32 flag;        // observed 0
+    uint32 type;        // 2 = motion detection
+    uint32 start_unix;  // clip start, seconds since 1970
+    uint32 end_unix;    // clip end
+    uint32 reserved;    // 0
+};
 ```
 
-The device acks with cmd=21 (we fire-and-forget; same behaviour as the
-vendor app).  A directional move continues until a ``stop`` is sent.
+Example response trailer with 8 records (160 bytes total).
 
-### Action codes (from vendor Java ``Parameter.PtzOrder`` enum)
+### REFINE (sub 3) request body (52 B)
 
-| Code | Name             | Notes |
-|------|------------------|-------|
-| 0    | ``stop``         | end current movement |
-| 1    | ``auto``         | start auto-rotation (not all cams) |
-| 2    | ``up``           | tilt up |
-| 3    | ``down``         | tilt down |
-| 4    | ``left``         | pan left |
-| 5    | ``right``        | pan right |
-| 6    | ``iris_open``    | iris open |
-| 7    | ``iris_close``   | iris close |
-| 8    | ``zoom_in``      | zoom in |
-| 9    | ``zoom_out``     | zoom out |
-| 10   | ``focus_far``    | focus far |
-| 11   | ``focus_near``   | focus near |
-| 12   | ``aux``          | aux (model-dependent) |
-| 13   | ``preset_set``   | save preset — pass index in ``param1`` |
-| 14   | ``preset_go``    | recall preset — pass index in ``param1`` |
-| 15   | ``preset_clear`` | delete preset — pass index in ``param1`` |
+| Offset | Size | Field | Notes |
+|--------|------|-------|-------|
+| 0 | 4 | subcmd (= 3) | |
+| 8 | 4 | flag | Observed = 1 |
+| 24 | 4 | flag | Observed = 15 (0x0f) |
+| 32 | 4 | `window_start_unix` | Clip's start_unix from the search result |
+| 36 | 4 | `window_end_unix` | `window_start_unix + 28800` (8 h later) |
+| 44 | 4 | sentinel | 0xFFFFFFFF |
+| 48 | 4 | sentinel | 0xFFFFFFFF |
 
-### Capability probe
+**Important**: sending REFINE immediately **starts streaming** MARF frames
+for the first matching clip.  No explicit START is needed.  The vendor app
+also sends subcmd 4 / 5 commands but the device accepts REFINE alone.
 
-PTZ-capable cameras advertise support in their SOUP settings response at
-``IPCam.ptzManager.ptzCtrlSpeed`` (default move speed, 6).  Non-PTZ
-cameras omit the ``ptzManager`` key entirely.
+### MARF codec IDs (playback vs live)
 
-The integration queries this once at setup via
-``CloudP2PControl.probe_capabilities()`` and only creates PTZ button
-entities + enables the ``eseecloud.ptz_move`` service for cameras that
-support PTZ.
+Live streams encode the codec as 4-char ASCII in bytes 32-35 of the MARF
+header (`"H264"`, `"H265"`, `"AAC1"`).  **Playback streams use numeric
+codec IDs** at offset 32:
 
-### Pure-Python helper
+| ID | Codec |
+|----|-------|
+| 0x0F | H.265 |
+| 0x0E | H.264 (expected, not confirmed) |
+| 0x08 | AAC1 (expected) |
+
+The integration's `_parse_marf` handles both representations transparently.
+
+### Example session
 
 ```python
-from eseecloud.cloud_p2p import CloudP2PControl, PTZ_ACTIONS
+from eseecloud.cloud_p2p import PlaybackSession
 
-with CloudP2PControl(eseeid, serial_id, device_password) as c:
-    caps = c.probe_capabilities()      # {"ptz": True, "ptz_speed": 6, ...}
-    c.ptz("left", speed=6)
-    time.sleep(0.5)
-    c.ptz("stop")
-    c.ptz("preset_go", preset=3)
+with PlaybackSession(eseeid, serial_id, device_password) as p:
+    # List today's recordings (UTC midnight -> midnight-1)
+    import datetime
+    now = datetime.datetime.now(datetime.timezone.utc)
+    start = int(datetime.datetime(
+        now.year, now.month, now.day, tzinfo=datetime.timezone.utc,
+    ).timestamp())
+    end = start + 86400 - 1
+    recs = p.list_recordings(start, end)
+    print(f"{len(recs)} motion clips today")
+
+    # Download the latest clip to MP4
+    latest = recs[-1]
+    meta = p.download_clip(latest, "/tmp/clip.mp4")
+    print(meta)  # {frames, bytes_raw, bytes_out, duration_sec, codec}
 ```
+
+### Reverse-engineering trail
+
+Cracked on 2026-12-16 from three PCAPdroid captures of vendor-app
+playback sessions:
+
+* **PCAP #1** (search only) — identified cmd=40/41 and the SEARCH/REFINE/START
+  sequence.
+* **PCAP #2** (3 clips, pause/resume) — narrowed subcommand semantics;
+  identified the 20-byte trailer records in SEARCH responses.
+* **PCAP #3** (4 clips including a different day) — revealed that fields
+  `+4..+27` in the subcmd=4 body are mostly uninitialised stack memory
+  (log leaks like `"s.e."`, `"4287"`, `"---"`), and that the opaque IDs
+  we were trying to crack were red herrings.
+
+The decisive test was sending **only** SEARCH + REFINE and observing MARF
+frames flow immediately — proving the REFINE subcommand is the actual
+"play" trigger on this firmware (4.2.52.0, B4-Q-AP hardware).

@@ -75,6 +75,10 @@ async def async_setup_entry(
                     unique_suffix=suffix,
                 )
             )
+        # Camera showing the first keyframe of the most recent
+        # motion-triggered recording from the SD card, with an attribute
+        # pointing to the downloaded MP4 for playback.
+        entities.append(EseeCloudLastClipCamera(coordinator, device, entry))
     async_add_entities(entities)
 
 
@@ -157,6 +161,166 @@ class EseeCloudSnapshotCamera(CoordinatorEntity[EseeAlarmCoordinator], Camera):
         )
         if new_latest and new_latest.unique_key != self._cached_key:
             self._cached_image = None
+        super()._handle_coordinator_update()
+
+
+# ---------------------------------------------------------------------------
+# Last motion-clip camera (SD-card playback)
+# ---------------------------------------------------------------------------
+
+class EseeCloudLastClipCamera(CoordinatorEntity[EseeAlarmCoordinator], Camera):
+    """Shows the first frame of the most recent motion-triggered recording
+    on the camera's SD card.
+
+    When a new motion event arrives via the cloud alarm feed, this entity
+    downloads the matching clip from the SD card (via P2P playback) and
+    extracts its first frame as a JPEG.  The full MP4 is cached under the
+    ``clip_file_path`` attribute for dashboards / automations that want
+    to play it.
+    """
+
+    _attr_has_entity_name = True
+    _attr_name = "Last motion clip"
+    _attr_icon = "mdi:video"
+
+    def __init__(self, coordinator: EseeAlarmCoordinator, device,
+                 entry: ConfigEntry) -> None:
+        CoordinatorEntity.__init__(self, coordinator)
+        Camera.__init__(self)
+        self._device = device
+        self._eseeid = str(device.eseeid)
+        self._device_name = entry.data.get(CONF_DEVICE_NAME, self._eseeid)
+        self._attr_unique_id = f"{self._eseeid}_last_clip"
+        self._clip_lock = asyncio.Lock()
+        self._cached_jpeg: Optional[bytes] = None
+        self._cached_for_key: Optional[str] = None
+        self._cached_clip_path: Optional[str] = None
+        self._cached_clip_meta: dict = {}
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        return DeviceInfo(
+            identifiers={(DOMAIN, self._eseeid)},
+            name=self._device_name,
+            manufacturer="EseeCloud",
+            model="Cloud camera",
+        )
+
+    @property
+    def extra_state_attributes(self) -> dict | None:
+        ev = self.coordinator.data.latest if self.coordinator.data else None
+        if not ev:
+            return None
+        attrs: dict = {
+            "event_type": ev.event_type,
+            "event_time": ev.dev_time,
+            "event_id": ev.message_id,
+        }
+        if self._cached_clip_path:
+            attrs["clip_file_path"] = self._cached_clip_path
+            attrs.update(self._cached_clip_meta)
+        return attrs
+
+    async def async_camera_image(
+        self, width: int | None = None, height: int | None = None,
+    ) -> bytes | None:
+        data = self.coordinator.data
+        if not data or not data.latest:
+            return None
+        ev = data.latest
+        if ev.unique_key == self._cached_for_key and self._cached_jpeg:
+            return self._cached_jpeg
+        async with self._clip_lock:
+            if ev.unique_key == self._cached_for_key and self._cached_jpeg:
+                return self._cached_jpeg
+            try:
+                result = await self.hass.async_add_executor_job(
+                    self._download_and_snapshot, ev.dev_time,
+                )
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("last-clip fetch failed for %s: %s",
+                                 ev.unique_key, err)
+                return self._cached_jpeg
+            if result:
+                self._cached_jpeg = result.get("jpeg")
+                self._cached_clip_path = result.get("clip_path")
+                self._cached_clip_meta = result.get("meta", {})
+                self._cached_for_key = ev.unique_key
+            return self._cached_jpeg
+
+    def _download_and_snapshot(self, event_unix_ts: int) -> dict | None:
+        """Blocking: find the recording matching ``event_unix_ts``,
+        download it, extract first frame as JPEG.  Returns a dict with
+        ``jpeg``, ``clip_path``, ``meta`` or None on failure."""
+        from ._vendor_lib.cloud_p2p import PlaybackSession
+        import os as _os
+        import subprocess as _sp
+
+        # Pick a cache dir; prefer HA config www so the user can link
+        clip_dir = "/config/www/eseecloud_clips"
+        try:
+            _os.makedirs(clip_dir, exist_ok=True)
+        except OSError:
+            clip_dir = "/tmp"
+
+        clip_path = _os.path.join(
+            clip_dir, f"{self._eseeid}_last_motion.mp4",
+        )
+
+        day_start = event_unix_ts - (event_unix_ts % 86400)
+        day_end = day_start + 86400 - 1
+
+        with PlaybackSession(
+            eseeid=self._eseeid,
+            serial_id=self._device.serial_id,
+            device_password=self._device.device_password,
+        ) as p:
+            recs = p.list_recordings(day_start, day_end)
+            if not recs:
+                _LOGGER.info("last-clip: no recordings for day")
+                return None
+            # Find record closest to the alarm time (within ±120s to be
+            # tolerant of camera/server clock skew and buffer delay)
+            target = None
+            best_dist = 10**9
+            for r in recs:
+                dist = abs(r.start_time - event_unix_ts)
+                if dist < best_dist and dist <= 120:
+                    best_dist = dist
+                    target = r
+            if target is None:
+                _LOGGER.info("last-clip: no recording within 120s of %d",
+                              event_unix_ts)
+                return None
+            meta = p.download_clip(target, clip_path)
+
+        # Extract the first frame as JPEG
+        try:
+            r = _sp.run([
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-i", clip_path,
+                "-frames:v", "1",
+                "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "4",
+                "pipe:1",
+            ], capture_output=True, timeout=10)
+            jpeg = r.stdout if r.returncode == 0 else None
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("last-clip: jpeg extract failed: %s", err)
+            jpeg = None
+
+        return {
+            "jpeg": jpeg,
+            "clip_path": clip_path,
+            "meta": meta,
+        }
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        new_latest = (
+            self.coordinator.data.latest if self.coordinator.data else None
+        )
+        if new_latest and new_latest.unique_key != self._cached_for_key:
+            self._cached_jpeg = None
         super()._handle_coordinator_update()
 
 
